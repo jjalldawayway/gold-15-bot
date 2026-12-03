@@ -1,0 +1,311 @@
+
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>GOLD 15 BOT</title>
+<style>
+body {
+ background:#101114;color:#fff;
+ font-family:Arial,sans-serif;
+ margin:0;padding:18px;
+}
+h1 {color:#e8bd58;margin-bottom:5px}
+.card {
+ background:#1c1e24;border-radius:16px;
+ padding:18px;margin:12px 0;
+}
+.label {color:#a5a5ad;font-size:13px}
+.value {font-size:28px;font-weight:bold;margin:8px 0}
+.grid {display:grid;grid-template-columns:1fr 1fr;gap:12px}
+.up {color:#42db91}
+.down {color:#ff6464}
+.gold {color:#e8bd58}
+input {width:100%;accent-color:#e8bd58}
+button {
+ width:100%;padding:15px;border:0;
+ border-radius:12px;background:#e8bd58;
+ color:#111;font-weight:bold;font-size:16px
+}
+canvas {width:100%;height:160px}
+small {color:#aaa;line-height:1.5}
+</style>
+</head>
+<body>
+<h1>GOLD 15 BOT</h1>
+<small>Kalshi • 15-minute gold tracker</small>
+
+<div class="card">
+<div class="label">Current gold price (proxy)</div>
+<div class="value gold" id="price">--</div>
+<div id="difference">Waiting for data</div>
+<small id="feed">Not connected</small>
+</div>
+
+<div class="grid">
+<div class="card">
+<div class="label">Price to beat</div>
+<div class="value" id="target">--</div>
+</div>
+<div class="card">
+<div class="label">Time remaining</div>
+<div class="value" id="timer">--:--</div>
+</div>
+</div>
+
+<div class="card">
+<div class="label">Live price movement</div>
+<canvas id="chart" width="600" height="260"></canvas>
+</div>
+
+<div class="grid">
+<div class="card">
+<div class="label">Kalshi YES ask</div>
+<div class="value up" id="yes">--</div>
+</div>
+<div class="card">
+<div class="label">Kalshi NO ask</div>
+<div class="value down" id="no">--</div>
+</div>
+</div>
+
+<div class="card">
+<div class="label">Projected closing price</div>
+<div class="value" id="projected">--</div>
+<p class="up" id="up">UP: --</p>
+<p class="down" id="down">DOWN: --</p>
+<div class="label">Experimental model score</div>
+</div>
+
+<div class="card">
+Confidence limiter: <b id="limitValue">75%</b>
+<input type="range" id="limit" min="50"
+max="95" value="75">
+<div class="value gold" id="signal">WAIT</div>
+<small>Scores are not validated probabilities.</small>
+</div>
+
+<button id="start">START AUTOMATIC TRACKING</button>
+<p id="status">Ready to connect</p>
+<small id="market"></small>
+<p><small>
+Free gold proxy data may differ from Kalshi's
+settlement feed. Forecasts are experimental.
+Keep this page open. No trades are placed.
+</small></p>
+
+<script>
+const $ = id => document.getElementById(id);
+const api =
+"https://api.elections.kalshi.com/trade-api/v2";
+let target = NaN, end = 0, ticker = "";
+let samples = [], running = false;
+let marketOK = false, goldOK = false;
+let lastMarket = 0, lastGold = 0;
+
+function money(n) {
+ return Number.isFinite(n)
+ ? "$" + n.toLocaleString("en-US",{
+ minimumFractionDigits:2,
+ maximumFractionDigits:2
+ }) : "--";
+}
+
+function numeric(v) {
+ return v === null || v === undefined || v === ""
+ ? NaN : Number(v);
+}
+
+async function get(url) {
+ const r = await fetch(url,{
+ cache:"no-store",
+ signal:AbortSignal.timeout(8000)
+ });
+ if(!r.ok) throw Error("HTTP "+r.status);
+ return r.json();
+}
+
+async function marketUpdate() {
+ const data = await get(api+
+ "/markets?series_ticker=KXGOLD15M&status=open&limit=100");
+ const m = (data.markets || [])
+ .filter(x => Date.parse(x.close_time)>Date.now()
+ && (!x.open_time ||
+ Date.parse(x.open_time)<=Date.now()))
+ .sort((a,b)=>Date.parse(a.close_time)-
+ Date.parse(b.close_time))[0];
+
+ if(!m) throw Error("No active gold contract");
+
+ if(ticker !== m.ticker) {
+ ticker=m.ticker;
+ samples=[];
+ }
+
+ end=Date.parse(m.close_time);
+ target=numeric(m.floor_strike);
+
+ $("target").textContent=money(target);
+ $("market").textContent=m.ticker;
+ const yes=numeric(m.yes_ask_dollars ??
+ (m.yes_ask == null ? null : m.yes_ask/100));
+ const no=numeric(m.no_ask_dollars ??
+ (m.no_ask == null ? null : m.no_ask/100));
+
+ $("yes").textContent=Number.isFinite(yes)
+ ? Math.round(yes*100)+"¢":"--";
+ $("no").textContent=Number.isFinite(no)
+ ? Math.round(no*100)+"¢":"--";
+
+ lastMarket=Date.now();
+ marketOK=true;
+}
+
+async function goldUpdate() {
+ const d=await get("https://api.gold-api.com/price/XAU");
+ const p=numeric(d.price);
+ if(!Number.isFinite(p)||p<=0)
+ throw Error("Invalid gold price");
+
+ const stamp=Date.parse(d.updatedAt);
+ if(!Number.isFinite(stamp) ||
+ Date.now()-stamp>30000)
+ throw Error("Gold quote stale or timestamp unavailable");
+
+ lastGold=stamp;
+ $("price").textContent=money(p);
+ $("feed").textContent="Quote: "+
+ new Date(stamp).toLocaleTimeString();
+
+ if(!samples.length ||
+ stamp>samples[samples.length-1].t) {
+ samples.push({p,t:stamp});
+ }
+ samples=samples.filter(s=>s.t>Date.now()-300000);
+ goldOK=true;
+}
+
+function draw() {
+ const c=$("chart"),ctx=c.getContext("2d");
+ ctx.clearRect(0,0,c.width,c.height);
+ if(samples.length<2)return;
+ const values=samples.map(s=>s.p);
+ if(Number.isFinite(target))values.push(target);
+ const lo=Math.min(...values)-0.1;
+ const hi=Math.max(...values)+0.1;
+ const y=p=>c.height-15-
+ (p-lo)/(hi-lo)*(c.height-30);
+ if(Number.isFinite(target)){
+ ctx.strokeStyle="#888";
+ ctx.setLineDash([8,6]);
+ ctx.beginPath();
+ ctx.moveTo(0,y(target));
+ ctx.lineTo(c.width,y(target));
+ ctx.stroke();
+ }
+ ctx.setLineDash([]);
+ ctx.strokeStyle="#e8bd58";
+ ctx.lineWidth=3;
+ ctx.beginPath();
+ samples.forEach((s,i)=>{
+ const x=i/(samples.length-1)*c.width;
+ if(i===0)ctx.moveTo(x,y(s.p));
+ else ctx.lineTo(x,y(s.p));
+ });
+ ctx.stroke();
+}
+
+function predict() {
+ $("limitValue").textContent=$("limit").value+"%";
+ $("signal").textContent="WAIT";
+ $("projected").textContent="--";
+ $("up").textContent="UP: --";
+ $("down").textContent="DOWN: --";
+
+ if(!marketOK||!goldOK||
+ Date.now()-lastGold>30000||
+ Date.now()-lastMarket>30000||
+ !Number.isFinite(target)||
+ end<=Date.now()||!samples.length)return;
+
+ const p=samples[samples.length-1].p;
+ const diff=p-target;
+ $("difference").textContent=
+ (diff>=0?"+":"-")+money(Math.abs(diff))+
+ " versus target";
+ draw();
+
+ if(samples.length<8)return;
+ const first=samples[0];
+ const last=samples[samples.length-1];
+ const elapsed=(last.t-first.t)/1000;
+ if(elapsed<60)return;
+
+ const remaining=(end-Date.now())/1000;
+ const drift=(last.p-first.p)/elapsed;
+ const projected=p+drift*Math.min(remaining,60)*0.5;
+
+ let variance=0;
+ for(let i=1;i<samples.length;i++){
+ const dt=(samples[i].t-samples[i-1].t)/1000;
+ if(dt>0){
+ const move=samples[i].p-samples[i-1].p;
+ variance+=Math.pow(move-drift*dt,2);
+ }
+ }
+ const uncertainty=Math.max(
+ 0.5,Math.sqrt(variance/elapsed*remaining)
+ );
+ const z=(projected-target)/uncertainty;
+ const up=Math.round(100/(1+Math.exp(-1.6*z)));
+ const score=Math.max(up,100-up);
+
+ $("projected").textContent=money(projected);
+ $("up").textContent="UP score: "+up+"%";
+ $("down").textContent="DOWN score: "+(100-up)+"%";
+
+ if(score>=Number($("limit").value)){
+ $("signal").textContent=
+ up>=50?"UP MODEL LEAN":"DOWN MODEL LEAN";
+ }
+}
+
+async function update(){
+ const errors=[];
+ await Promise.all([
+ marketUpdate().catch(e=>{
+ marketOK=false;
+ errors.push("Kalshi: "+e.message);
+ }),
+ goldUpdate().catch(e=>{
+ goldOK=false;
+ errors.push("Gold: "+e.message);
+ })
+ ]);
+ $("status").textContent=errors.length
+ ? errors.join(" | ")
+ : "Connected • "+new Date().toLocaleTimeString();
+ predict();
+ if(running)setTimeout(update,5000);
+}
+
+setInterval(()=>{
+ const s=Math.max(0,Math.ceil((end-Date.now())/1000));
+ $("timer").textContent=end
+ ? String(Math.floor(s/60)).padStart(2,"0")+":"+
+ String(s%60).padStart(2,"0"):"--:--";
+ predict();
+},1000);
+
+$("limit").oninput=predict;
+$("start").onclick=()=>{
+ if(running)return;
+ running=true;
+ $("start").textContent="TRACKING ACTIVE";
+ $("start").disabled=true;
+ update();
+};
+</script>
+</body>
+</html>
